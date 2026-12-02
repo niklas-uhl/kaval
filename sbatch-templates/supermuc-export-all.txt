@@ -1,0 +1,29 @@
+#!/bin/bash
+# Backup for supermuc.txt, for when Slurm holds jobs with "user env retrieval failed requeued held".
+# sbatch --export=NONE implies --get-user-env, which captures a login environment on the node within a
+# timeout; --export=ALL skips that and passes on the submitting shell's environment instead. Submit from a
+# clean login shell. Use with --sbatch-template.
+#SBATCH --nodes=${nodes}
+#SBATCH -o ${output_log}
+#SBATCH -e ${error_output_log}
+#SBATCH -J ${job_name}
+#SBATCH --partition=${job_queue}
+#SBATCH --time=${time_string}
+#SBATCH --export=ALL
+#SBATCH --account=${account}
+#SBATCH --switches=${islands}
+#SBATCH --ear=off
+
+${module_setup}
+module load slurm_setup
+
+islands_used=$$(scontrol show hostnames "$$SLURM_JOB_NODELIST" | sed -n 's/^\(i[0-9][0-9]*\).*/\1/p' | sort -u | paste -sd, -)
+echo "[LOG] JobID=$${SLURM_JOB_ID}"
+echo "[LOG] Nodes=$${SLURM_JOB_NODELIST}"
+echo "[LOG] Islands=$${islands_used:-unknown}"
+echo "[LOG] NumNodes=$${SLURM_JOB_NUM_NODES}"
+echo "[LOG] Modules:"
+module list 2>&1
+echo "[LOG] PATH=$$PATH"
+
+${commands}
