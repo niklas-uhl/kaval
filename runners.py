@@ -23,7 +23,7 @@
 from expcore import ExperimentSuite, parse_time_limit
 import expcore
 from pathlib import Path
-import subprocess, sys, json, os, shlex
+import subprocess, sys, json, os, re, shlex
 import math as m
 from string import Template
 import time
@@ -256,11 +256,17 @@ class SharedMemoryRunner(BaseRunner):
         input_filter = getattr(self, "input_filter", None)
         config_index_filter = getattr(self, "config_index_filter", None)
         config_filter = getattr(self, "config_filter", None)
+        runs = getattr(self, "runs", None)
+        if runs is not None:
+            # --runs-file: exactly the listed runs, at their own core counts (no --cores / --min/--max-cores)
+            runs = runs_of_suite(runs, {self.suite_name, experiment_suite.name})
+            cores_list = sorted({cores for _, cores, _ in runs.values()})
+        generated = []
         for iinput, input in enumerate(experiment_suite.inputs):
             if not input_matches_filter(input, input_filter):
                 continue
             for ncores in cores_list:
-                if ncores < min_cores or ncores > max_cores:
+                if runs is None and (ncores < min_cores or ncores > max_cores):
                     continue
                 for seed in experiment_suite.seeds:
                     for threads_per_rank in experiment_suite.threads_per_rank:
@@ -273,6 +279,11 @@ class SharedMemoryRunner(BaseRunner):
                             config_job_name = self.config_name(
                                 iinput, input, mpi_ranks, threads_per_rank, i, seed=seed
                             )
+                            if runs is not None:
+                                run_part = f"-{config_job_name}"
+                                if run_part not in runs:
+                                    continue
+                                generated.append(run_part)
                             json_output_prefix_path = (
                                 self.output_directory / f"{config_job_name}_timer.json"
                             )
@@ -315,6 +326,8 @@ class SharedMemoryRunner(BaseRunner):
                                 self.failed += 1
                                 print("failed.")
                             self.total_jobs += 1
+        if runs is not None:
+            warn_unmatched_runs(self.suite_name, runs, generated)
         print(
             f"Finished suite {experiment_suite.name}. Output files in {self.output_directory}"
         )
@@ -407,12 +420,18 @@ class SBatchRunner(BaseRunner):
         input_filter = getattr(self, "input_filter", None)
         config_index_filter = getattr(self, "config_index_filter", None)
         config_filter = getattr(self, "config_filter", None)
+        runs = getattr(self, "runs", None)
+        if runs is not None:
+            # --runs-file: exactly the listed runs, at their own core counts (no --cores / --min/--max-cores)
+            runs = runs_of_suite(runs, {self.suite_name, experiment_suite.name})
+            cores_list = sorted({cores for _, cores, _ in runs.values()})
+        generated = []
         units = []
         for iinput, input in enumerate(experiment_suite.inputs):
             if not input_matches_filter(input, input_filter):
                 continue
             for ncores in cores_list:
-                if ncores < min_cores or ncores > max_cores:
+                if runs is None and (ncores < min_cores or ncores > max_cores):
                     continue
                 if experiment_suite.tasks_per_node:
                     tasks_per_node = experiment_suite.tasks_per_node
@@ -450,6 +469,13 @@ class SBatchRunner(BaseRunner):
                             config_jobname = self.jobname(
                                 iinput, input, mpi_ranks, threads_per_rank, i, seed=seed
                             )
+                            if runs is not None:
+                                run_part = config_jobname[len(self.suite_name):]
+                                if run_part not in runs:
+                                    continue
+                                generated.append(run_part)
+                                if runs[run_part][2] is not None:
+                                    job_time_limit = runs[run_part][2]
                             cmd, env_variables = self.make_cmd_for_config(
                                 experiment_suite,
                                 input,
@@ -479,6 +505,8 @@ class SBatchRunner(BaseRunner):
                             commands,
                         )
                     )
+        if runs is not None:
+            warn_unmatched_runs(self.suite_name, runs, generated)
         return units
 
     def write_job(
@@ -836,6 +864,48 @@ def pack_jobs(runs, job_dir, log_dir, pack_name, max_job_time=None):
     print(f"Created {njobs} packed job files in directory {job_dir}.")
 
 
+def parse_runs_file(path):
+    """Read a --runs-file: one run per line, its job name as kaval writes it into the job files and logs
+    (``<suite>-in<i>_<input>-r<ranks>-t<threads>-c<config>-s<seed>``), optionally followed by a per-run time
+    limit in any format ``parse_time_limit`` accepts. Blank lines and ``#`` comments are skipped.
+    Returns ``{name: seconds or None}``."""
+    runs = {}
+    with open(path) as f:
+        for lineno, line in enumerate(f, 1):
+            fields = line.split("#", 1)[0].split()
+            if not fields:
+                continue
+            if len(fields) > 2:
+                raise ValueError(f"{path}:{lineno}: expected '<run name> [time limit]', got {line.strip()!r}")
+            runs[fields[0]] = parse_time_limit(fields[1]) if len(fields) == 2 else None
+    return runs
+
+
+_RUN_NAME = re.compile(r"-in\d+_.*-r(\d+)-t(\d+)-c\d+(?:-s\d+)?")
+
+
+def runs_of_suite(runs, suite_names):
+    """The entries of a parsed --runs-file that belong to a suite known under ``suite_names`` (its own name
+    and the one --name/--prefix/--suffix give its jobs): ``{run part: (name, cores, limit)}``, keyed by the
+    part after the suite name (``-in<i>_...``). A name belongs to the suite if it is ``<suite name>-in<i>_...``,
+    so suites whose names prefix each other (``foo`` and ``foo-bar``) do not take each other's runs."""
+    own = {}
+    for name, limit in runs.items():
+        for suite_name in suite_names:
+            if name.startswith(suite_name) and (m := _RUN_NAME.fullmatch(name[len(suite_name):])):
+                own[name[len(suite_name):]] = (name, int(m[1]) * int(m[2]), limit)
+    return own
+
+
+def warn_unmatched_runs(suite_name, runs, generated):
+    missing = sorted(name for part, (name, _, _) in runs.items() if part not in set(generated))
+    if missing:
+        print(f"Warning: {len(missing)} run(s) of {suite_name} in --runs-file match no run of the suite "
+              f"(input, config or seed index changed, or excluded by another filter):", file=sys.stderr)
+        for name in missing:
+            print(f"  {name}", file=sys.stderr)
+
+
 def input_matches_filter(input, patterns):
     """True if `input` should be kept under an --input-filter substring list.
 
@@ -993,6 +1063,7 @@ def get_runner(args, suite, name_override=None):
         runner.input_filter = getattr(args, "input_filter", None)
         runner.config_index_filter = set(args.config_index) if getattr(args, "config_index", None) else None
         runner.config_filter = parse_config_filter(getattr(args, "config_filter", None))
+        runner.runs = parse_runs_file(args.runs_file) if getattr(args, "runs_file", None) else None
         if getattr(args, "copy_binary", False):
             runner.prepare_binary(suite)
         return runner
@@ -1090,6 +1161,7 @@ def get_runner(args, suite, name_override=None):
     runner.input_filter = getattr(args, "input_filter", None)
     runner.config_index_filter = set(args.config_index) if getattr(args, "config_index", None) else None
     runner.config_filter = parse_config_filter(getattr(args, "config_filter", None))
+    runner.runs = parse_runs_file(args.runs_file) if getattr(args, "runs_file", None) else None
     if getattr(args, "copy_binary", False):
         runner.prepare_binary(suite)
     return runner
