@@ -523,6 +523,7 @@ class ExperimentSuite:
         max_cores=None,
         job_time_limit=None,
         input_job_time_limit={},
+        input_cores={},
         threads_option_name=None,
     ):
         self.name = name
@@ -541,6 +542,7 @@ class ExperimentSuite:
         self.input_time_limit = input_time_limit
         self.job_time_limit = job_time_limit
         self.input_job_time_limit = input_job_time_limit
+        self.input_cores = input_cores
         # When set, every run gets this option with its threads_per_rank value
         # (e.g. "threads" -> --threads "4"), for binaries that take their thread
         # count on the command line rather than from OMP_NUM_THREADS.
@@ -552,6 +554,11 @@ class ExperimentSuite:
     def get_input_time_limit(self, input_name, cores=None):
         """Per-run limit in seconds for this input at ``cores`` (limits may depend on the core count)."""
         return resolve_time_limit(self.input_time_limit.get(input_name, self.time_limit), cores)
+
+    def input_allows_cores(self, input_name, cores):
+        """False if ``input_settings`` gives this input a ``min_cores`` / ``max_cores`` that excludes ``cores``."""
+        lo, hi = self.input_cores.get(input_name, (None, None))
+        return (lo is None or cores >= lo) and (hi is None or cores <= hi)
 
     def get_input_job_time_limit(self, input_name, cores=None):
         return resolve_time_limit(self.input_job_time_limit.get(input_name, self.job_time_limit), cores)
@@ -754,6 +761,47 @@ def dedup_inputs(inputs):
     return result
 
 
+INPUT_SETTINGS_KEYS = {"time_limit", "job_time_limit", "min_cores", "max_cores"}
+
+
+def apply_input_settings(settings, inputs, time_limits, job_time_limits, path):
+    """Apply a suite's ``input_settings``: ``{<substring>: {time_limit, job_time_limit, min_cores, max_cores}}``.
+
+    A key selects the inputs whose name or short name contains it (case-insensitive, as ``--input-filter``), so
+    limits and core ranges can be set per input of a shared instance set without copying its definitions. The
+    limits override the instance set's and take ``parse_time_limit_spec`` values (also core-count maps). An input
+    matched by two keys is an error, a key that matches no input a warning. Fills ``time_limits`` and
+    ``job_time_limits`` in place; returns ``{input name: (min_cores, max_cores)}``."""
+    for key, values in settings.items():
+        unknown = set(values or {}) - INPUT_SETTINGS_KEYS
+        if unknown:
+            raise ValueError(f"{path}: input_settings[{key!r}]: unknown keys {sorted(unknown)}; "
+                             f"allowed: {sorted(INPUT_SETTINGS_KEYS)}.")
+    used = set()
+    input_cores = {}
+    for inp in inputs:
+        if not isinstance(inp, InputGraph):
+            continue
+        haystacks = [inp.name.lower(), inp.short_name.lower()]
+        keys = [k for k in settings if any(str(k).lower() in h for h in haystacks)]
+        if len(keys) > 1:
+            raise ValueError(f"{path}: input {inp.name} matches several input_settings keys: {keys}.")
+        if not keys:
+            continue
+        used.add(keys[0])
+        values = settings[keys[0]] or {}
+        if "time_limit" in values:
+            time_limits[inp.name] = parse_time_limit_spec(values["time_limit"])
+        if "job_time_limit" in values:
+            job_time_limits[inp.name] = parse_time_limit_spec(values["job_time_limit"])
+        if "min_cores" in values or "max_cores" in values:
+            input_cores[inp.name] = (values.get("min_cores"), values.get("max_cores"))
+    for key in settings:
+        if key not in used:
+            logging.warning("%s: input_settings key %r matches no input.", path, key)
+    return input_cores
+
+
 def load_suite_from_yaml(path, instance_sets=None):
     with open(path, "r") as file:
         data = yaml.safe_load(file)
@@ -770,6 +818,9 @@ def load_suite_from_yaml(path, instance_sets=None):
         raise ValueError(f"Suite '{path}' is missing a 'graphs' (or 'inputs') list.")
     inputs, time_limits, job_time_limits = parse_graph_list(input_list, instance_sets)
     inputs = dedup_inputs(inputs)
+    input_cores = apply_input_settings(
+        data.get("input_settings") or {}, inputs, time_limits, job_time_limits, path
+    )
     if "executable" in data:
         executable = data["executable"]
     else:
@@ -798,6 +849,7 @@ def load_suite_from_yaml(path, instance_sets=None):
             parse_time_limit_spec(data["job_time_limit"]) if "job_time_limit" in data else None
         ),
         input_job_time_limit=job_time_limits,
+        input_cores=input_cores,
         threads_option_name=data.get("threads_option_name"),
     )
 

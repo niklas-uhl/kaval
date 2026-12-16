@@ -268,6 +268,8 @@ class SharedMemoryRunner(BaseRunner):
             for ncores in cores_list:
                 if runs is None and (ncores < min_cores or ncores > max_cores):
                     continue
+                if not experiment_suite.input_allows_cores(getattr(input, "name", str(input)), ncores):
+                    continue
                 for seed in experiment_suite.seeds:
                     for threads_per_rank in experiment_suite.threads_per_rank:
                         for i, config in enumerate(experiment_suite.configs):
@@ -432,6 +434,8 @@ class SBatchRunner(BaseRunner):
                 continue
             for ncores in cores_list:
                 if runs is None and (ncores < min_cores or ncores > max_cores):
+                    continue
+                if not experiment_suite.input_allows_cores(getattr(input, "name", str(input)), ncores):
                     continue
                 if experiment_suite.tasks_per_node:
                     tasks_per_node = experiment_suite.tasks_per_node
