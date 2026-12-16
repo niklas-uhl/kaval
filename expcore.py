@@ -91,6 +91,29 @@ def parse_time_limit(value):
     )
 
 
+def parse_time_limit_spec(value):
+    """A ``time_limit`` / ``job_time_limit`` value: one limit (see ``parse_time_limit``), or a mapping from core count
+    to limit, e.g. ``{48: 30m, 384: 10m, 3072: 5m}``. A mapping is a step function: each limit applies from its core
+    count up to the next key; below the smallest key the smallest key's limit applies. Returns seconds, or a sorted
+    list of ``(cores, seconds)``."""
+    if isinstance(value, dict):
+        if not value:
+            raise ValueError("Empty time limit mapping.")
+        return sorted((int(cores), parse_time_limit(limit)) for cores, limit in value.items())
+    return parse_time_limit(value)
+
+
+def resolve_time_limit(spec, cores):
+    """The limit in seconds that a ``parse_time_limit_spec`` result gives at ``cores`` (None stays None)."""
+    if not isinstance(spec, list):
+        return spec
+    limit = spec[0][1]
+    for from_cores, seconds in spec:
+        if cores is not None and cores >= from_cores:
+            limit = seconds
+    return limit
+
+
 def is_argument_flag_only(arg_type, arg_value):
     return arg_type == CLIArgumentType.FLAG and isinstance(arg_value, bool)
 
@@ -500,6 +523,7 @@ class ExperimentSuite:
         max_cores=None,
         job_time_limit=None,
         input_job_time_limit={},
+        input_cores={},
         threads_option_name=None,
     ):
         self.name = name
@@ -518,6 +542,7 @@ class ExperimentSuite:
         self.input_time_limit = input_time_limit
         self.job_time_limit = job_time_limit
         self.input_job_time_limit = input_job_time_limit
+        self.input_cores = input_cores
         # When set, every run gets this option with its threads_per_rank value
         # (e.g. "threads" -> --threads "4"), for binaries that take their thread
         # count on the command line rather than from OMP_NUM_THREADS.
@@ -526,11 +551,17 @@ class ExperimentSuite:
     def set_input_time_limit(self, input_name, time_limit):
         self.input_time_limit[input_name] = time_limit
 
-    def get_input_time_limit(self, input_name):
-        return self.input_time_limit.get(input_name, self.time_limit)
+    def get_input_time_limit(self, input_name, cores=None):
+        """Per-run limit in seconds for this input at ``cores`` (limits may depend on the core count)."""
+        return resolve_time_limit(self.input_time_limit.get(input_name, self.time_limit), cores)
 
-    def get_input_job_time_limit(self, input_name):
-        return self.input_job_time_limit.get(input_name, self.job_time_limit)
+    def input_allows_cores(self, input_name, cores):
+        """False if ``input_settings`` gives this input a ``min_cores`` / ``max_cores`` that excludes ``cores``."""
+        lo, hi = self.input_cores.get(input_name, (None, None))
+        return (lo is None or cores >= lo) and (hi is None or cores <= hi)
+
+    def get_input_job_time_limit(self, input_name, cores=None):
+        return resolve_time_limit(self.input_job_time_limit.get(input_name, self.job_time_limit), cores)
 
     def __repr__(self):
         return f"ExperimentSuite({self.name}, {self.cores}, {self.inputs}, {self.configs}, {self.time_limit}, {self.input_time_limit})"
@@ -685,10 +716,10 @@ def parse_graph_list(graph_list, instance_sets=None, _seen=None, overrides=None)
             inputs.extend(new_inputs)
             if time_limit_val is not None:
                 for inp in new_inputs:
-                    time_limits[inp.name] = parse_time_limit(time_limit_val)
+                    time_limits[inp.name] = parse_time_limit_spec(time_limit_val)
             if job_time_limit_val is not None:
                 for inp in new_inputs:
-                    job_time_limits[inp.name] = parse_time_limit(job_time_limit_val)
+                    job_time_limits[inp.name] = parse_time_limit_spec(job_time_limit_val)
         else:
             raise ValueError(f"No generator defined for graph: {graph}.")
     return inputs, time_limits, job_time_limits
@@ -730,6 +761,47 @@ def dedup_inputs(inputs):
     return result
 
 
+INPUT_SETTINGS_KEYS = {"time_limit", "job_time_limit", "min_cores", "max_cores"}
+
+
+def apply_input_settings(settings, inputs, time_limits, job_time_limits, path):
+    """Apply a suite's ``input_settings``: ``{<substring>: {time_limit, job_time_limit, min_cores, max_cores}}``.
+
+    A key selects the inputs whose name or short name contains it (case-insensitive, as ``--input-filter``), so
+    limits and core ranges can be set per input of a shared instance set without copying its definitions. The
+    limits override the instance set's and take ``parse_time_limit_spec`` values (also core-count maps). An input
+    matched by two keys is an error, a key that matches no input a warning. Fills ``time_limits`` and
+    ``job_time_limits`` in place; returns ``{input name: (min_cores, max_cores)}``."""
+    for key, values in settings.items():
+        unknown = set(values or {}) - INPUT_SETTINGS_KEYS
+        if unknown:
+            raise ValueError(f"{path}: input_settings[{key!r}]: unknown keys {sorted(unknown)}; "
+                             f"allowed: {sorted(INPUT_SETTINGS_KEYS)}.")
+    used = set()
+    input_cores = {}
+    for inp in inputs:
+        if not isinstance(inp, InputGraph):
+            continue
+        haystacks = [inp.name.lower(), inp.short_name.lower()]
+        keys = [k for k in settings if any(str(k).lower() in h for h in haystacks)]
+        if len(keys) > 1:
+            raise ValueError(f"{path}: input {inp.name} matches several input_settings keys: {keys}.")
+        if not keys:
+            continue
+        used.add(keys[0])
+        values = settings[keys[0]] or {}
+        if "time_limit" in values:
+            time_limits[inp.name] = parse_time_limit_spec(values["time_limit"])
+        if "job_time_limit" in values:
+            job_time_limits[inp.name] = parse_time_limit_spec(values["job_time_limit"])
+        if "min_cores" in values or "max_cores" in values:
+            input_cores[inp.name] = (values.get("min_cores"), values.get("max_cores"))
+    for key in settings:
+        if key not in used:
+            logging.warning("%s: input_settings key %r matches no input.", path, key)
+    return input_cores
+
+
 def load_suite_from_yaml(path, instance_sets=None):
     with open(path, "r") as file:
         data = yaml.safe_load(file)
@@ -746,6 +818,9 @@ def load_suite_from_yaml(path, instance_sets=None):
         raise ValueError(f"Suite '{path}' is missing a 'graphs' (or 'inputs') list.")
     inputs, time_limits, job_time_limits = parse_graph_list(input_list, instance_sets)
     inputs = dedup_inputs(inputs)
+    input_cores = apply_input_settings(
+        data.get("input_settings") or {}, inputs, time_limits, job_time_limits, path
+    )
     if "executable" in data:
         executable = data["executable"]
     else:
@@ -764,16 +839,17 @@ def load_suite_from_yaml(path, instance_sets=None):
         inputs,
         configs,
         tasks_per_node=data.get("tasks_per_node"),
-        time_limit=parse_time_limit(data["time_limit"]) if "time_limit" in data else None,
+        time_limit=parse_time_limit_spec(data["time_limit"]) if "time_limit" in data else None,
         seeds=data.get("seeds", [0]),
         omit_seed=data.get("omit_seed", True),
         input_time_limit=time_limits,
         min_cores=data.get("min_cores"),
         max_cores=data.get("max_cores"),
         job_time_limit=(
-            parse_time_limit(data["job_time_limit"]) if "job_time_limit" in data else None
+            parse_time_limit_spec(data["job_time_limit"]) if "job_time_limit" in data else None
         ),
         input_job_time_limit=job_time_limits,
+        input_cores=input_cores,
         threads_option_name=data.get("threads_option_name"),
     )
 
