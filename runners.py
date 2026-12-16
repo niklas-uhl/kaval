@@ -887,8 +887,8 @@ def parse_config_filter(pairs):
 def _expand_cores_tokens(tokens, min_cores, max_cores, tasks_per_node=None):
     """Expand a list of ncores tokens into a concrete list of core counts.
 
-    A single special keyword ('pow2', 'sqr', 'sqr-pow2', 'node-size-pow2') is
-    expanded against the given bounds; otherwise the tokens are treated as an
+    A single special keyword ('pow2', 'sqr', 'sqr-pow2', 'node-size-pow2',
+    'node-size-pow2-sqr') is expanded against the given bounds; otherwise the tokens are treated as an
     explicit list of integers. Shared by the --cores CLI override and the
     suite's ncores field so both accept the same keywords. A bare keyword
     (e.g. ncores: sqr-pow2) is accepted as well as a single-element list.
@@ -919,13 +919,16 @@ def _expand_cores_tokens(tokens, min_cores, max_cores, tasks_per_node=None):
                     lst.append(val)
                 val *= 4
             return lst
-        if token == "node-size-pow2":
+        if token in ("node-size-pow2", "node-size-pow2-sqr"):
             if not tasks_per_node:
-                raise SystemExit("'node-size-pow2' ncores requires --tasks-per-node or suite.tasks_per_node to be set")
+                raise SystemExit(f"'{token}' ncores requires --tasks-per-node or suite.tasks_per_node to be set")
             lst, val = [], int(tasks_per_node)
             while val <= max_cores:
-                if val >= min_cores:
-                    lst.append(val)
+                # node-size-pow2-sqr: the largest square that fits in the allocation (codes that need a square
+                # process count); the bounds apply to the result, as for every keyword
+                cores = m.isqrt(val) ** 2 if token == "node-size-pow2-sqr" else val
+                if cores >= min_cores:
+                    lst.append(cores)
                 val *= 2
             return lst
     return [int(c) for c in tokens]
@@ -950,12 +953,18 @@ def _resolve_cores_bounds(args, suite):
     return min_cores, max_cores
 
 
-def _expand_cores_override(args, suite):
-    """Expand --cores tokens into a concrete list, or return None to use suite cores."""
+def _expand_cores_override(args, suite, machine_tasks_per_node=None):
+    """Expand --cores tokens into a concrete list, or return None to use suite cores.
+
+    Tasks per node: the suite's, else --tasks-per-node, else the machine's default (as for the suite's ncores)."""
     if not getattr(args, "cores", None):
         return None
     min_cores, max_cores = _resolve_cores_bounds(args, suite)
-    tpn = (suite.tasks_per_node if getattr(suite, "tasks_per_node", None) else None) or getattr(args, "tasks_per_node", None)
+    tpn = (
+        (suite.tasks_per_node if getattr(suite, "tasks_per_node", None) else None)
+        or getattr(args, "tasks_per_node", None)
+        or machine_tasks_per_node
+    )
     return _expand_cores_tokens(args.cores, min_cores, max_cores, tpn)
 
 
@@ -980,7 +989,7 @@ def get_runner(args, suite, name_override=None):
         )
         runner.max_cores = max_cores
         runner.min_cores = min_cores
-        runner.override_cores = _expand_cores_override(args, suite)
+        runner.override_cores = _expand_cores_override(args, suite, getattr(runner, "tasks_per_node", None))
         runner.input_filter = getattr(args, "input_filter", None)
         runner.config_index_filter = set(args.config_index) if getattr(args, "config_index", None) else None
         runner.config_filter = parse_config_filter(getattr(args, "config_filter", None))
@@ -1077,7 +1086,7 @@ def get_runner(args, suite, name_override=None):
 
     runner.max_cores = max_cores
     runner.min_cores = min_cores
-    runner.override_cores = _expand_cores_override(args, suite)
+    runner.override_cores = _expand_cores_override(args, suite, getattr(runner, "tasks_per_node", None))
     runner.input_filter = getattr(args, "input_filter", None)
     runner.config_index_filter = set(args.config_index) if getattr(args, "config_index", None) else None
     runner.config_filter = parse_config_filter(getattr(args, "config_filter", None))
