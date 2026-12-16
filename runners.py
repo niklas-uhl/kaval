@@ -450,7 +450,7 @@ class SBatchRunner(BaseRunner):
                 base_subs["account"] = project
                 base_subs["module_setup"] = self.module_setup()
                 base_subs["job_time_limit"] = experiment_suite.get_input_job_time_limit(
-                    input.name
+                    input.name, ncores
                 )
                 commands = []
                 for threads_per_rank in experiment_suite.threads_per_rank:
@@ -464,7 +464,7 @@ class SBatchRunner(BaseRunner):
                                 job_time_limit = self.time_limit
                             else:
                                 job_time_limit = experiment_suite.get_input_time_limit(
-                                    input.name
+                                    input.name, ncores
                                 )
                             config_jobname = self.jobname(
                                 iinput, input, mpi_ranks, threads_per_rank, i, seed=seed
