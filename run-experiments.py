@@ -146,6 +146,15 @@ def main():
         "(e.g. --config-filter variant=bfs1 boost=True); values are compared as strings.",
     )
     parser.add_argument(
+        "--runs-file",
+        help="Only generate these runs: a file with one job name per line as kaval writes it into the job "
+        "files and logs (<suite>-in<i>_<input>-r<ranks>-t<threads>-c<config>-s<seed>), optionally followed by "
+        "that run's time limit (overrides -t and the suite's). Each run uses its own core count; --cores, "
+        "--min-cores and --max-cores are ignored. The other filters still apply. The suite part of a name may be "
+        "the suite's own name or the one --name/--prefix/--suffix give it. Runs of suites not given are "
+        "ignored; listed runs the suite does not generate are reported.",
+    )
+    parser.add_argument(
         "-t", "--time-limit",
         default=parse_time_limit(os.environ["TIME_LIMIT"]) if "TIME_LIMIT" in os.environ else None,
         type=parse_time_limit,
